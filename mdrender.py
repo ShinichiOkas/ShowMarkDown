@@ -307,6 +307,7 @@ _EXTENSION_CONFIGS = {
 # ---------------------------------------------------------------------------
 
 _IMG_SRC_RE = re.compile(r'(<img\b[^>]*?\bsrc\s*=\s*)(["\'])(.*?)\2', re.IGNORECASE | re.DOTALL)
+_A_HREF_RE = re.compile(r'(<a\b[^>]*?\bhref\s*=\s*)(["\'])(.*?)\2', re.IGNORECASE | re.DOTALL)
 _URL_SCHEME_RE = re.compile(r'^[a-zA-Z][a-zA-Z0-9+.\-]*:')
 _WIN_DRIVE_RE = re.compile(r'^[a-zA-Z]:[\\/]')
 
@@ -346,6 +347,24 @@ def rewrite_image_paths(html_text, base_dir):
     return _IMG_SRC_RE.sub(repl, html_text)
 
 
+def rewrite_link_paths(html_text, base_dir):
+    """<a href> の相対パスを file:// 絶対URLに書き換える。
+
+    一時HTMLを %TEMP% に書き出して開いているため、相対リンクのままだと
+    WebView2 が %TEMP% を基準に解決してしまい、リンク先のファイルに到達できない。
+    画像と同じく、MDファイルのあるフォルダを基準に絶対URLへ直す。
+    """
+    if base_dir is None:
+        return html_text
+
+    def repl(m):
+        return '%s%s%s%s' % (m.group(1), m.group(2),
+                             html.escape(resolve_local_url(m.group(3), base_dir), quote=True),
+                             m.group(2))
+
+    return _A_HREF_RE.sub(repl, html_text)
+
+
 # ---------------------------------------------------------------------------
 # 公開API
 # ---------------------------------------------------------------------------
@@ -360,4 +379,6 @@ def render(text, base_dir=None):
         tab_length=2,
     )
     body = md.convert(text)
-    return rewrite_image_paths(body, base_dir)
+    body = rewrite_image_paths(body, base_dir)
+    body = rewrite_link_paths(body, base_dir)
+    return body

@@ -20,11 +20,13 @@ if sys.platform == 'win32':
 
 import atexit
 import html
+import subprocess
 import tempfile
 import threading
 import time
 import webbrowser
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 import webview
 
@@ -185,7 +187,48 @@ def get_css():
         background-color: #218838;
         box-shadow: 0 6px 16px rgba(40, 167, 69, 0.4);
     }
-    
+    /* 印刷ボタン。浮きボタンの共通部分は .edit-btn を流用し、鉛筆ボタンの真上に置く */
+    .print-btn {
+        bottom: 98px;
+        right: 36px;
+        width: 44px;
+        height: 44px;
+        background-color: #ffffff;
+        color: #586069;
+        border: 1px solid #d1d5da;
+        box-shadow: 0 2px 8px rgba(27, 31, 35, 0.15);
+    }
+    .print-btn:hover {
+        background-color: #f6f8fa;
+        color: #24292e;
+        box-shadow: 0 4px 12px rgba(27, 31, 35, 0.2);
+    }
+    .print-btn svg {
+        width: 20px;
+        height: 20px;
+    }
+    /* 戻るボタン。印刷ボタンの更に上に置く。履歴がないときは非表示 */
+    .back-btn {
+        bottom: 154px;
+        right: 36px;
+        width: 44px;
+        height: 44px;
+        background-color: #ffffff;
+        color: #586069;
+        border: 1px solid #d1d5da;
+        box-shadow: 0 2px 8px rgba(27, 31, 35, 0.15);
+        display: none;
+    }
+    .back-btn:hover {
+        background-color: #f6f8fa;
+        color: #24292e;
+        box-shadow: 0 4px 12px rgba(27, 31, 35, 0.2);
+    }
+    .back-btn svg {
+        width: 20px;
+        height: 20px;
+    }
+
     #editor-container {
         display: none;
         max-width: 900px;
@@ -354,6 +397,50 @@ def get_css():
     mark {
         background-color: #fff5b1;
     }
+
+    /* ===== 印刷 ===== */
+    @media print {
+        html {
+            /* 画面の表示倍率（<html> の inline zoom）を紙に持ち込まない */
+            zoom: 1 !important;
+            /* 「背景のグラフィック」を指定しなくてもコードや表の背景を出す */
+            -webkit-print-color-adjust: exact;
+            print-color-adjust: exact;
+        }
+        body {
+            padding: 0;
+        }
+        .markdown-body {
+            max-width: none;
+        }
+        .edit-btn {
+            display: none;
+        }
+        /* 画面ではスクロールで見せている横長の内容は、紙では右端で切れて消えるので折り返す */
+        pre, pre code {
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+        }
+        pre, .math-block {
+            overflow: visible;
+        }
+        table {
+            display: table;
+            width: auto;
+            overflow: visible;
+        }
+        table th, table td {
+            overflow-wrap: anywhere;
+        }
+        /* 見出しだけがページ末に残らないように。ブロックはなるべく途中で割らない */
+        h1, h2, h3, h4, h5, h6 {
+            break-after: avoid;
+            break-inside: avoid;
+        }
+        pre, blockquote, tr, img, .math-block {
+            break-inside: avoid;
+        }
+    }
     """
 
 def convert_md_to_html(filepath):
@@ -470,21 +557,111 @@ def convert_md_to_html(filepath):
             </svg>
         </button>
 
+        <button id="print-btn" class="edit-btn print-btn" title="Print">
+            <!-- プリンタアイコン -->
+            <svg viewBox="0 0 24 24">
+                <path d="M19 8H5c-1.66 0-3 1.34-3 3v6h4v4h12v-4h4v-6c0-1.66-1.34-3-3-3zm-3 11H8v-5h8v5zm3-7c-.55 0-1-.45-1-1s.45-1 1-1 1 .45 1 1-.45 1-1 1zm-1-9H6v4h12V3z"/>
+            </svg>
+        </button>
+
+        <button id="back-btn" class="edit-btn back-btn" title="Back (Alt+Left)">
+            <!-- 左矢印アイコン -->
+            <svg viewBox="0 0 24 24">
+                <path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/>
+            </svg>
+        </button>
+
         <script>
-            // 外部リンククリックの処理
+            // リンククリックの処理
+            //
+            // - http(s) / mailto / ftp: 既定ブラウザで開く
+            // - file:// のうち .md/.markdown: 同じウィンドウで差し替えて開く
+            // - それ以外の file:// : OS の既定アプリで開く
+            // - ページ内アンカー(#...)やその他のスキームは WebView2 に任せる
             document.addEventListener('click', function(e) {
                 var target = e.target;
                 while (target && target.tagName !== 'A') {
                     target = target.parentNode;
                 }
-                if (target && target.tagName === 'A') {
-                    var href = target.getAttribute('href');
-                    if (href && (href.startsWith('http://') || href.startsWith('https://') || href.startsWith('mailto:') || href.startsWith('ftp:'))) {
-                        e.preventDefault();
-                        pywebview.api.open_external_link(href);
+                if (!target || target.tagName !== 'A') return;
+                var href = target.getAttribute('href');
+                if (!href) return;
+
+                if (href.startsWith('http://') || href.startsWith('https://') || href.startsWith('mailto:') || href.startsWith('ftp:')) {
+                    e.preventDefault();
+                    pywebview.api.open_external_link(href);
+                    return;
+                }
+                if (href.startsWith('#')) return;  // ページ内アンカーは素通し
+
+                // mdrender で <a href> は絶対URL(file://)へ書き換え済み。href ではなく
+                // 解決済みの target.href を見る（相対のまま来た場合も WebView2 が解決した結果が入る）
+                var resolved = target.href || href;
+                if (resolved.startsWith('file:///') || resolved.startsWith('file://')) {
+                    e.preventDefault();
+                    var lower = resolved.toLowerCase().split('#')[0].split('?')[0];
+                    if (lower.endsWith('.md') || lower.endsWith('.markdown')) {
+                        pywebview.api.open_md_link(resolved);
+                    } else {
+                        pywebview.api.open_local_link(resolved);
                     }
                 }
             });
+
+            // 戻るボタン
+            (function() {
+                var backBtn = document.getElementById('back-btn');
+
+                function refresh() {
+                    if (!window.pywebview || !pywebview.api) {
+                        setTimeout(refresh, 100);
+                        return;
+                    }
+                    pywebview.api.can_go_back().then(function(can) {
+                        backBtn.style.display = can ? 'flex' : 'none';
+                    });
+                }
+                refresh();
+
+                backBtn.addEventListener('click', function() {
+                    pywebview.api.go_back();
+                });
+
+                // Alt+Left でも戻る
+                document.addEventListener('keydown', function(e) {
+                    if (e.altKey && e.key === 'ArrowLeft') {
+                        e.preventDefault();
+                        pywebview.api.go_back();
+                    }
+                });
+            })();
+
+            // 印刷（Chromium の印刷プレビュー）
+            //
+            // 非デバッグ実行では pywebview が AreBrowserAcceleratorKeysEnabled と
+            // AreDefaultContextMenusEnabled を切るため、Ctrl+P も右クリックの「印刷」も無い。
+            // 入口はこのボタンだけ。
+            (function() {
+                document.getElementById('print-btn').addEventListener('click', function() {
+                    window.print();
+                });
+
+                // 閉じた <details> は中身が印刷されないので、印刷のあいだだけ開く
+                var opened = [];
+                window.addEventListener('beforeprint', function() {
+                    var closed = document.querySelectorAll('#view-container details:not([open])');
+                    for (var i = 0; i < closed.length; i++) {
+                        closed[i].open = true;
+                        opened.push(closed[i]);
+                    }
+                });
+                window.addEventListener('afterprint', function() {
+                    for (var i = 0; i < opened.length; i++) {
+                        opened[i].open = false;
+                    }
+                    opened = [];
+                });
+            })();
 
             // 編集モードトグル処理
             (function() {
@@ -495,7 +672,8 @@ def convert_md_to_html(filepath):
                 var rawMarkdown = document.getElementById('raw-markdown');
                 var iconEdit = document.getElementById('icon-edit');
                 var iconSave = document.getElementById('icon-save');
-                
+                var printBtn = document.getElementById('print-btn');
+
                 var isEditing = false;
                 
                 modeToggle.addEventListener('click', function() {
@@ -515,7 +693,12 @@ def convert_md_to_html(filepath):
                         modeToggle.title = "Save & View";
                         iconEdit.style.display = 'none';
                         iconSave.style.display = 'block';
-                        
+                        // 印刷できるのは表示モードだけ。保存すると再読込で戻る
+                        printBtn.style.display = 'none';
+                        // 戻るボタンも編集中は隠す
+                        var backBtn = document.getElementById('back-btn');
+                        if (backBtn) backBtn.style.display = 'none';
+
                         // Python側に通知
                         pywebview.api.set_editing(true);
                     } else {
@@ -614,12 +797,81 @@ class Api:
         self._is_editing = False
         # ファイル監視スレッドと共有する。保存直後の二重リロードを防ぐ
         self._last_mtime = None
+        # リンクで遷移したときの履歴（戻る用）
+        self._history = []
+
+    def can_go_back(self):
+        return bool(self._history)
 
     def set_window(self, window):
         self._window = window
 
     def open_external_link(self, url):
         webbrowser.open(url)
+
+    def _file_url_to_path(self, url):
+        try:
+            parsed = urlparse(url)
+            if parsed.scheme != 'file':
+                return None
+            # file:///C:/foo/bar.md -> /C:/foo/bar.md -> C:/foo/bar.md
+            path = unquote(parsed.path)
+            if path.startswith('/') and len(path) > 2 and path[2] == ':':
+                path = path[1:]
+            return path
+        except Exception:
+            return None
+
+    def open_local_link(self, url):
+        """file:// のローカルファイルをOSの既定アプリで開く。"""
+        path = self._file_url_to_path(url)
+        if not path:
+            return
+        try:
+            os.startfile(path)  # Windows
+        except Exception:
+            try:
+                subprocess.Popen(['xdg-open', path])
+            except Exception:
+                pass
+
+    def _open_md_path(self, path, record_history=True, prev_path=None):
+        """内部: 指定の .md を開き直す。履歴記録は呼び出し側が制御。"""
+        if record_history and prev_path:
+            self._history.append(prev_path)
+
+        self._filepath = path
+        try:
+            self._last_mtime = os.path.getmtime(path)
+        except Exception:
+            self._last_mtime = 0
+
+        write_page(convert_md_to_html(path))
+        if self._window:
+            try:
+                self._window.set_title(f"{os.path.basename(path)} - showmd")
+            except Exception:
+                pass
+            reload_page(self._window)
+
+    def open_md_link(self, url):
+        """別の .md ファイルを同じウィンドウで差し替えて開く。現在地を履歴に積む。"""
+        path = self._file_url_to_path(url)
+        if not path or not os.path.exists(path):
+            # 見つからない場合はOSに任せる
+            self.open_local_link(url)
+            return
+        self._open_md_path(path, record_history=True, prev_path=self._filepath)
+
+    def go_back(self):
+        """履歴の一つ前の .md に戻る。戻れたら True を返す。"""
+        if not self._history:
+            return False
+        prev = self._history.pop()
+        if not prev or not os.path.exists(prev):
+            return False
+        self._open_md_path(prev, record_history=False)
+        return True
 
     def set_editing(self, is_editing):
         self._is_editing = is_editing
@@ -665,11 +917,13 @@ def watch_file(filepath, window, api):
         time.sleep(0.5)
         if api._is_editing:
             continue
+        # open_md_link で開き直されたら新しい filepath を見る
+        current_path = api._filepath or filepath
         try:
-            current_mtime = os.path.getmtime(filepath)
+            current_mtime = os.path.getmtime(current_path)
             if current_mtime != api._last_mtime:
                 api._last_mtime = current_mtime
-                write_page(convert_md_to_html(filepath))
+                write_page(convert_md_to_html(current_path))
                 reload_page(window)
         except Exception:
             pass
