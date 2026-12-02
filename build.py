@@ -4,6 +4,7 @@ import sys
 import os
 import shutil
 import tempfile
+import uuid
 
 # --install: ビルドした exe を PATH の通った所へ置く。決定順:
 #   --install-dir 引数 > 環境変数 AGENT_INSTALL_DIR > 既定 %USERPROFILE%\.local\bin (= ~/.local/bin)
@@ -16,6 +17,72 @@ def resolve_install_dir(install_dir_arg):
     if env:
         return env
     return os.path.join(os.path.expanduser('~'), '.local', 'bin')
+
+
+# ホットスワップ: 起動中の exe は上書き・削除できないが、リネームはできる(Windows)。
+# 旧 exe を `showmd.exe.old.<uid>` へ退避してから新 exe を置く。起動中のウィンドウは
+# 旧版のまま動き続け、次に起動したものから新版になる(閉じる必要がない)。
+# 退避した旧版は、掴まれていなければ消す。まだ起動中で消せないものは次回のビルドで消す。
+def purge_old_exes(dest_dir, exe_name):
+    prefix = exe_name + '.old.'
+    try:
+        names = os.listdir(dest_dir)
+    except OSError:
+        return
+    for name in names:
+        if name.startswith(prefix):
+            try:
+                os.remove(os.path.join(dest_dir, name))
+            except OSError:
+                pass  # まだ起動中。次回に消す
+
+
+def hot_swap_copy(src, dest):
+    """src を dest へ置く。dest が起動中でも置ける。戻り値: 退避が起きたか。"""
+    dest_dir = os.path.dirname(os.path.abspath(dest))
+    exe_name = os.path.basename(dest)
+    purge_old_exes(dest_dir, exe_name)
+    swapped = False
+    try:
+        shutil.copy2(src, dest)
+    except PermissionError:
+        # 起動中で上書きできない -> 旧 exe を脇へ退避して置き直す
+        old = f"{dest}.old.{uuid.uuid4().hex[:8]}"
+        os.replace(dest, old)
+        shutil.copy2(src, dest)
+        swapped = True
+    purge_old_exes(dest_dir, exe_name)
+    return swapped
+
+
+def running_showmd_pids():
+    """起動中の showmd.exe の PID 一覧(取れなければ空)。"""
+    if os.name != 'nt':
+        return []
+    try:
+        out = subprocess.run(
+            ['tasklist', '/FI', 'IMAGENAME eq showmd.exe', '/FO', 'CSV', '/NH'],
+            capture_output=True, text=True, timeout=15).stdout
+    except Exception:
+        return []
+    pids = []
+    for line in out.splitlines():
+        cols = [c.strip('"') for c in line.split('","')]
+        if len(cols) > 1 and cols[0].lower().startswith('showmd.exe'):
+            pids.append(cols[1].strip('"'))
+    return pids
+
+
+def place_exe(src, dest, label):
+    """hot_swap_copy を呼んで結果を表示する。成功なら True。"""
+    try:
+        swapped = hot_swap_copy(src, dest)
+    except Exception as e:
+        print(f"Error {label} {dest}: {e}")
+        return False
+    note = " (hot-swapped: running instance kept on the old build)" if swapped else ""
+    print(f"{label}: {dest}{note}")
+    return True
 
 
 def main():
@@ -94,28 +161,29 @@ def main():
             size_mb = os.path.getsize(exe_path) / (1024 * 1024)
             print(f"Generated EXE size: {size_mb:.2f} MB")
             
-            # dist からカレントディレクトリにコピーする
-            dest_path = os.path.join('.', 'showmd.exe')
-            try:
-                # すでに存在するEXEファイルがある場合は上書きコピー
-                shutil.copy2(exe_path, dest_path)
-                print(f"Copied to {dest_path}")
-            except Exception as e:
-                print(f"Error copying {exe_path} to {dest_path}: {e}")
+            # dist からカレントディレクトリへ置く(起動中でもホットスワップで置ける)
+            place_exe(exe_path, os.path.join('.', 'showmd.exe'), 'Copied to')
 
             # --install: PATH の通った所へ置く(決定順は resolve_install_dir を参照)
             if args.install:
                 install_dir = resolve_install_dir(args.install_dir)
                 try:
                     os.makedirs(install_dir, exist_ok=True)
-                    install_path = os.path.join(install_dir, 'showmd.exe')
-                    shutil.copy2(exe_path, install_path)
-                    print(f"Installed: {install_path}")
+                except Exception as e:
+                    print(f"Error creating {install_dir}: {e}")
+                    install_ok = False
+                else:
+                    install_ok = place_exe(exe_path, os.path.join(install_dir, 'showmd.exe'), 'Installed')
+                if install_ok:
                     path_dirs = [d.rstrip(os.sep) for d in os.environ.get('PATH', '').split(os.pathsep)]
                     if install_dir.rstrip(os.sep) not in path_dirs:
                         print(f"WARN: {install_dir} is not on PATH (this process)")
-                except Exception as e:
-                    print(f"Error installing to {install_dir}: {e}")
+                    pids = running_showmd_pids()
+                    if pids:
+                        print(f"NOTE: showmd.exe is running (PID {', '.join(pids)}). "
+                              "Those windows stay on the old build; reopen them to use the new one.")
+                else:
+                    sys.exit(1)
     else:
         print("Build failed.")
 
